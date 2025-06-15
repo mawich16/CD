@@ -1,18 +1,19 @@
-""" Impenetrable Server."""
-import socket
-import uvicorn
+"""Impenetrable Server - Modernized Version"""
+
 import secrets
 import string
 import time
-import logging
-from logging.config import dictConfig
 import random
+import logging
 from datetime import datetime, timedelta
+from pathlib import Path
 
+from fastapi import FastAPI, Depends, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
-
-from fastapi import Depends, FastAPI, HTTPException, status, Request
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
+from typing import Annotated
+
+import uvicorn
 
 from const import (
     BANNED_TIME,
@@ -25,107 +26,95 @@ from const import (
     PASSWORD_SIZE,
 )
 
-dictConfig(
-    {
-        "version": 1,
-        "disable_existing_loggers": False,
-        "formatters": {
-            "default": {
-                "()": "uvicorn.logging.DefaultFormatter",
-                "fmt": "%(levelprefix)s %(asctime)s %(message)s",
-                "datefmt": "%Y-%m-%d %H:%M:%S",
-            },
-        },
-        "handlers": {
-            "default": {
-                "formatter": "default",
-                "class": "logging.StreamHandler",
-                "stream": "ext://sys.stderr",
-            },
-        },
-        "loggers": {
-            "server": {"handlers": ["default"], "level": "DEBUG"},
-        },
-    }
+# Logging Configuration
+logging.basicConfig(
+    level=logging.DEBUG,
+    format="%(levelname)s %(asctime)s %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
 )
-
 logger = logging.getLogger("server")
 
-
-def randompassword(size=4):
-    chars = string.ascii_uppercase + string.ascii_lowercase + string.digits
-    return "".join(random.choice(chars) for x in range(size))
-
-
-PASSWORD = randompassword(PASSWORD_SIZE)
-logger.debug("\t\t\t\tPassword: %s", PASSWORD)
-
+# FastAPI App Setup
 app = FastAPI()
 security = HTTPBasic()
-monitored = {}
-banned = {}
+
+# In-memory tracking
+monitored: dict[str, tuple[int, datetime]] = {}
+banned: dict[str, datetime] = {}
+
+# Password Generation
+def generate_password(length: int = 4) -> str:
+    characters = string.ascii_letters + string.digits
+    return "".join(secrets.choice(characters) for _ in range(length))
+
+PASSWORD = generate_password(PASSWORD_SIZE)
+logger.debug("Generated Password: %s", PASSWORD)
 
 
+# Authentication Dependency
 def authenticate(
-    credentials: HTTPBasicCredentials = Depends(security), request: Request = None
-):
-    global monitored, banned
+    credentials: Annotated[HTTPBasicCredentials, Depends(security)],
+    request: Request,
+) -> str:
+    client_ip = request.client.host
+    current_time = datetime.now()
 
-    tries, last_seen = monitored.get(request.client.host, (0, datetime.now()))
+    tries, last_seen = monitored.get(client_ip, (0, current_time))
 
-    if request.client.host in banned:
-        logger.debug("You're banned")
-        if datetime.now() > banned[request.client.host] + timedelta(
-            milliseconds=BANNED_TIME
-        ):
-            logger.debug("Unbanning %s", request.client.host)
-            del banned[request.client.host]
-            tries = 0
-        else:
-            monitored[request.client.host] = (tries, datetime.now())
+    # Banned check
+    if client_ip in banned:
+        banned_until = banned[client_ip] + timedelta(milliseconds=BANNED_TIME)
+        if current_time < banned_until:
+            logger.debug("Access denied. %s is currently banned.", client_ip)
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 headers={"WWW-Authenticate": "Basic"},
             )
+        else:
+            logger.debug("Unbanning %s", client_ip)
+            del banned[client_ip]
+            tries = 0
 
-    if request.client.host not in monitored or datetime.now() > last_seen + timedelta(
-        milliseconds=COOLDOWN_TIME
-    ):
-        logger.debug("Start monitoring %s", request.client)
+    # Cooldown check
+    if current_time > last_seen + timedelta(milliseconds=COOLDOWN_TIME):
+        logger.debug("Cooldown expired for %s", client_ip)
         time.sleep(NEW_PENALTY / 1000)
         tries = 0
     else:
-        logger.debug("Try %s by %s", tries, request.client)
-
         tries += 1
-    monitored[request.client.host] = (tries, datetime.now())
+        logger.debug("Try #%d from %s", tries, client_ip)
 
-    if monitored[request.client.host][0] >= random.choice(range(MIN_TRIES, MAX_TRIES)):
-        banned[request.client.host] = datetime.now()
-        logger.debug("Banning %s", request.client.host)
+    monitored[client_ip] = (tries, current_time)
+
+    if tries >= random.randint(MIN_TRIES, MAX_TRIES):
+        banned[client_ip] = current_time
+        logger.debug("Banning %s after too many tries", client_ip)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             headers={"WWW-Authenticate": "Basic"},
         )
 
-    correct_username = secrets.compare_digest(credentials.username, "root")
-    correct_password = secrets.compare_digest(credentials.password, PASSWORD)
-    if not (correct_username and correct_password):
-        time.sleep(random.randint(MIN_VALIDATE, MAX_VALIDATE) / 1000)
+    # Credential check
+    is_valid_user = secrets.compare_digest(credentials.username, "root")
+    is_valid_pass = secrets.compare_digest(credentials.password, PASSWORD)
+
+    if not (is_valid_user and is_valid_pass):
+        time.sleep(random.uniform(MIN_VALIDATE, MAX_VALIDATE) / 1000)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             headers={"WWW-Authenticate": "Basic"},
         )
+
     return credentials.password
 
 
-@app.get("/")
-def read_current_user(password: str = Depends(authenticate)):
-    file_like = open("success.jpg", mode="rb")
-    return StreamingResponse(file_like)
+@app.get("/", response_class=StreamingResponse)
+def read_protected_file(password: Annotated[str, Depends(authenticate)]):
+    file_path = Path("success.jpg")
+    if not file_path.is_file():
+        raise HTTPException(status_code=404, detail="File not found")
+
+    return StreamingResponse(file_path.open("rb"), media_type="image/jpeg")
 
 
-if __name__ == "__main__":
 
-    logger.info("\t\t\t\tMy IP: %s", socket.gethostbyname(socket.gethostname()))
-    uvicorn.run(app, host="0.0.0.0", port=8000)

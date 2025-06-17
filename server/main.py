@@ -59,6 +59,13 @@ def authenticate(
     client_ip = request.client.host
     current_time = datetime.now()
 
+    if len(monitored) > 3:
+        logger.error("More then 3 nodes accessing the server")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            headers={"WWW-Authenticate": "Basic"},
+        )
+
     tries, last_seen = monitored.get(client_ip, (0, current_time))
 
     # Banned check
